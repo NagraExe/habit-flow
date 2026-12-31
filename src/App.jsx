@@ -1,7 +1,17 @@
 import { useEffect, useState } from 'react'
-import { db, hashPin, getTodayStr, getPastDays, formatDate } from './db'
+import {
+  db,
+  hashPin,
+  getTodayStr,
+  getPastDays,
+  getMonthGrid,
+  getMonthLabel,
+  formatDate
+} from './db'
 import {
   Check,
+  X,
+  Minus,
   Plus,
   Trash2,
   Lock,
@@ -10,12 +20,16 @@ import {
   Flame,
   ArrowUp,
   ArrowDown,
+  ArrowLeft,
+  ChevronLeft,
+  ChevronRight,
   Settings,
   ShieldCheck,
   RotateCcw
 } from 'lucide-react'
 
 const COLORS = ['#10b981', '#6366f1', '#f59e0b', '#ec4899', '#06b6d4']
+const WEEKDAYS = ['Su', 'Mo', 'Tu', 'We', 'Th', 'Fr', 'Sa']
 
 export default function App() {
   const [hasPin, setHasPin] = useState(null)
@@ -25,17 +39,20 @@ export default function App() {
   const [pinInput, setPinInput] = useState('')
   const [pinError, setPinError] = useState('')
 
-  // Preferences (stored locally in db.meta)
+  // Preferences
   const [requirePinOnLoad, setRequirePinOnLoad] = useState(true)
   const [showStreaks, setShowStreaks] = useState(true)
-  const [defaultStatsRange, setDefaultStatsRange] = useState('week')
 
   const [tab, setTab] = useState('today')
-  const [statsRange, setStatsRange] = useState('week')
   const [habits, setHabits] = useState([])
-  const [todayLogs, setTodayLogs] = useState(new Set())
   const [allLogs, setAllLogs] = useState([])
   const [newHabit, setNewHabit] = useState('')
+
+  // Habit Detail Calendar Modal State
+  const now = new Date()
+  const [selectedHabitId, setSelectedHabitId] = useState(null)
+  const [viewYear, setViewYear] = useState(now.getFullYear())
+  const [viewMonth, setViewMonth] = useState(now.getMonth())
 
   // Settings tab states
   const [settingsAuthPin, setSettingsAuthPin] = useState('')
@@ -47,7 +64,6 @@ export default function App() {
 
   const today = getTodayStr()
   const weekDays = getPastDays(7)
-  const monthDays = getPastDays(30)
 
   useEffect(() => {
     async function init() {
@@ -55,7 +71,6 @@ export default function App() {
       const savedName = await db.meta.get('username')
       const savedReqPin = await db.meta.get('requirePinOnLoad')
       const savedShowStreaks = await db.meta.get('showStreaks')
-      const savedDefaultStats = await db.meta.get('defaultStatsRange')
 
       const pinExists = !!savedPin
       setHasPin(pinExists)
@@ -67,18 +82,9 @@ export default function App() {
       const reqPin = savedReqPin ? savedReqPin.value : true
       setRequirePinOnLoad(reqPin)
       if (savedShowStreaks !== undefined) setShowStreaks(savedShowStreaks.value)
-      if (savedDefaultStats?.value) {
-        setDefaultStatsRange(savedDefaultStats.value)
-        setStatsRange(savedDefaultStats.value)
-      }
 
-      if (pinExists && !reqPin) {
-        setUnlocked(true)
-      }
-
-      if (navigator.storage?.persist) {
-        navigator.storage.persist()
-      }
+      if (pinExists && !reqPin) setUnlocked(true)
+      if (navigator.storage?.persist) navigator.storage.persist()
     }
     init()
   }, [])
@@ -87,7 +93,6 @@ export default function App() {
     if (unlocked) loadData()
   }, [unlocked])
 
-  // Lock settings authorization whenever you leave the settings tab
   useEffect(() => {
     if (tab !== 'settings') {
       setSettingsAuthorized(false)
@@ -103,7 +108,62 @@ export default function App() {
     const logs = await db.logs.toArray()
     setHabits(h)
     setAllLogs(logs)
-    setTodayLogs(new Set(logs.filter(l => l.date === today).map(l => l.habitId)))
+  }
+
+  function getStatus(habitId, dateStr) {
+    const log = allLogs.find(l => l.habitId === habitId && l.date === dateStr)
+    return log ? log.status || 'done' : null
+  }
+
+  async function setHabitStatus(habitId, dateStr, status) {
+    const existing = await db.logs.where({ habitId, date: dateStr }).first()
+    if (!status) {
+      if (existing) await db.logs.delete(existing.id)
+    } else if (existing) {
+      await db.logs.update(existing.id, { status })
+    } else {
+      await db.logs.add({ habitId, date: dateStr, status })
+    }
+    loadData()
+  }
+
+  // Toggle Done / Clear for Today checkbox
+  async function toggleDoneToday(habitId) {
+    const current = getStatus(habitId, today)
+    await setHabitStatus(habitId, today, current === 'done' ? null : 'done')
+  }
+
+  // Toggle Skip / Clear for Today skip button
+  async function toggleSkipToday(habitId) {
+    const current = getStatus(habitId, today)
+    await setHabitStatus(habitId, today, current === 'skipped' ? null : 'skipped')
+  }
+
+  // Cycle status in the Habit Details calendar: none -> done -> skipped -> missed -> none
+  async function cycleDateStatus(habitId, dateStr) {
+    const current = getStatus(habitId, dateStr)
+    const next =
+      current === null
+        ? 'done'
+        : current === 'done'
+        ? 'skipped'
+        : current === 'skipped'
+        ? 'missed'
+        : null
+    await setHabitStatus(habitId, dateStr, next)
+  }
+
+  function changeMonth(delta) {
+    const d = new Date(viewYear, viewMonth + delta, 1)
+    setViewYear(d.getFullYear())
+    setViewMonth(d.getMonth())
+  }
+
+  function openHabitDetails(habitId) {
+    const d = new Date()
+    setViewYear(d.getFullYear())
+    setViewMonth(d.getMonth())
+    setSelectedHabitId(habitId)
   }
 
   async function handlePinSubmit(e) {
@@ -163,55 +223,57 @@ export default function App() {
   async function moveHabit(index, direction) {
     const targetIndex = index + direction
     if (targetIndex < 0 || targetIndex >= habits.length) return
-
     const current = habits[index]
     const target = habits[targetIndex]
-    const currentOrder = current.order ?? index
-    const targetOrder = target.order ?? targetIndex
-
-    await db.habits.update(current.id, { order: targetOrder })
-    await db.habits.update(target.id, { order: currentOrder })
-    loadData()
-  }
-
-  async function toggleHabit(habitId, dateStr = today) {
-    const existing = await db.logs.where({ habitId, date: dateStr }).first()
-    if (existing) {
-      await db.logs.delete(existing.id)
-    } else {
-      await db.logs.add({ habitId, date: dateStr })
-    }
+    await db.habits.update(current.id, { order: target.order ?? targetIndex })
+    await db.habits.update(target.id, { order: current.order ?? index })
     loadData()
   }
 
   async function deleteHabit(id) {
     await db.habits.delete(id)
     await db.logs.where('habitId').equals(id).delete()
+    if (selectedHabitId === id) setSelectedHabitId(null)
     loadData()
   }
 
+  // Skipped days keep the streak alive without incrementing it
   function getStreak(habitId) {
-    const dates = new Set(allLogs.filter(l => l.habitId === habitId).map(l => l.date))
     let streak = 0
     const d = new Date()
-    while (true) {
+    for (let i = 0; i < 3650; i++) {
       const str = formatDate(d)
-      if (dates.has(str)) {
+      const status = getStatus(habitId, str)
+      if (status === 'done') {
         streak++
         d.setDate(d.getDate() - 1)
+      } else if (status === 'skipped') {
+        d.setDate(d.getDate() - 1)
+      } else if (str === today) {
+        d.setDate(d.getDate() - 1)
       } else {
-        if (str === today) {
-          d.setDate(d.getDate() - 1)
-          continue
-        }
         break
       }
     }
     return streak
   }
 
-  function isDoneOn(habitId, dateStr) {
-    return allLogs.some(l => l.habitId === habitId && l.date === dateStr)
+  function getMonthPercentage(habitId, year, month) {
+    const grid = getMonthGrid(year, month).filter(c => c.inMonth && c.date <= today)
+    let done = 0
+    let counted = 0
+    for (const c of grid) {
+      const s = getStatus(habitId, c.date)
+      if (s === 'skipped') continue
+      if (s === 'done') {
+        done++
+        counted++
+      } else if (s === 'missed') {
+        counted++
+      }
+    }
+    if (counted === 0) return 0
+    return Math.round((done / counted) * 100)
   }
 
   // Settings Handlers
@@ -277,11 +339,11 @@ export default function App() {
     await db.meta.clear()
     setHabits([])
     setAllLogs([])
-    setTodayLogs(new Set())
     setUsername('')
     setEditName('')
     setHasPin(false)
     setUnlocked(false)
+    setSelectedHabitId(null)
     setSettingsAuthorized(false)
     setTab('today')
   }
@@ -339,15 +401,151 @@ export default function App() {
     )
   }
 
-  const completedCount = habits.filter(h => todayLogs.has(h.id)).length
+  // HABIT DETAILS FULL MONTH CALENDAR VIEW
+  const selectedHabit = habits.find(h => h.id === selectedHabitId)
+  if (selectedHabit) {
+    const grid = getMonthGrid(viewYear, viewMonth)
+    const monthPct = getMonthPercentage(selectedHabit.id, viewYear, viewMonth)
+    const streak = getStreak(selectedHabit.id)
+
+    return (
+      <div className="min-h-screen bg-zinc-950 text-zinc-100 pb-10">
+        <div className="max-w-md mx-auto px-4 pt-5">
+          {/* Top Bar */}
+          <div className="flex items-center justify-between mb-6">
+            <button
+              onClick={() => setSelectedHabitId(null)}
+              className="flex items-center gap-2 text-zinc-300 hover:text-white transition"
+            >
+              <ArrowLeft className="w-5 h-5" />
+              <span className="text-lg font-semibold">Habit details</span>
+            </button>
+            <button
+              onClick={() => deleteHabit(selectedHabit.id)}
+              className="p-2 text-zinc-500 hover:text-rose-400 transition"
+              aria-label="Delete habit"
+            >
+              <Trash2 className="w-4 h-4" />
+            </button>
+          </div>
+
+          {/* Habit Title & Stats */}
+          <div className="flex items-start justify-between mb-6">
+            <div>
+              <h2 className="text-xl font-bold">{selectedHabit.name}</h2>
+              <p className="text-xs text-zinc-400 flex items-center gap-1.5 mt-1">
+                <Flame className="w-3.5 h-3.5 text-amber-400" /> {streak} day streak
+              </p>
+            </div>
+            <span className="text-sm font-semibold text-zinc-300">{monthPct}%</span>
+          </div>
+
+          {/* Month Switcher */}
+          <div className="bg-zinc-900/60 border border-zinc-800 rounded-3xl p-4">
+            <div className="flex items-center justify-between mb-5 px-2">
+              <button
+                onClick={() => changeMonth(-1)}
+                className="p-1.5 rounded-full text-zinc-400 hover:text-white hover:bg-zinc-800 transition"
+              >
+                <ChevronLeft className="w-5 h-5" />
+              </button>
+              <span className="text-sm font-semibold">{getMonthLabel(viewYear, viewMonth)}</span>
+              <button
+                onClick={() => changeMonth(1)}
+                className="p-1.5 rounded-full text-zinc-400 hover:text-white hover:bg-zinc-800 transition"
+              >
+                <ChevronRight className="w-5 h-5" />
+              </button>
+            </div>
+
+            {/* Weekday Labels */}
+            <div className="grid grid-cols-7 gap-2 mb-3 text-center">
+              {WEEKDAYS.map(w => (
+                <span key={w} className="text-[11px] text-zinc-500 font-medium">
+                  {w}
+                </span>
+              ))}
+            </div>
+
+            {/* Month Days Grid */}
+            <div className="grid grid-cols-7 gap-y-3 gap-x-2 justify-items-center">
+              {grid.map(cell => {
+                if (!cell.inMonth) {
+                  return (
+                    <div
+                      key={cell.date}
+                      className="w-9 h-9 rounded-full flex items-center justify-center text-xs text-zinc-800"
+                    >
+                      {cell.dayNum}
+                    </div>
+                  )
+                }
+
+                const status = getStatus(selectedHabit.id, cell.date)
+                const isToday = cell.date === today
+
+                let circleClass = 'border border-zinc-700 text-zinc-400'
+                let content = cell.dayNum
+
+                if (status === 'done') {
+                  circleClass = 'bg-emerald-400 text-zinc-950 border-transparent'
+                  content = <Check className="w-4 h-4 stroke-[3]" />
+                } else if (status === 'skipped') {
+                  circleClass = 'bg-zinc-400 text-zinc-950 border-transparent'
+                  content = <Minus className="w-4 h-4 stroke-[3]" />
+                } else if (status === 'missed') {
+                  circleClass = 'bg-rose-500 text-zinc-950 border-transparent'
+                  content = <X className="w-4 h-4 stroke-[3]" />
+                }
+
+                return (
+                  <button
+                    key={cell.date}
+                    onClick={() => cycleDateStatus(selectedHabit.id, cell.date)}
+                    className="flex flex-col items-center gap-1"
+                    title={cell.date}
+                  >
+                    <div
+                      className={`w-9 h-9 rounded-full flex items-center justify-center text-xs font-semibold transition active:scale-90 ${circleClass}`}
+                    >
+                      {content}
+                    </div>
+                    {isToday && <span className="w-3 h-0.5 rounded-full bg-sky-400" />}
+                  </button>
+                )
+              })}
+            </div>
+          </div>
+
+          {/* Legend / Helper */}
+          <div className="flex items-center justify-center gap-4 mt-5 text-[11px] text-zinc-400">
+            <span className="flex items-center gap-1.5">
+              <span className="w-3 h-3 rounded-full bg-emerald-400 inline-block" /> Done
+            </span>
+            <span className="flex items-center gap-1.5">
+              <span className="w-3 h-3 rounded-full bg-zinc-400 inline-block" /> Skip
+            </span>
+            <span className="flex items-center gap-1.5">
+              <span className="w-3 h-3 rounded-full bg-rose-500 inline-block" /> Miss
+            </span>
+          </div>
+          <p className="text-center text-[11px] text-zinc-500 mt-2">
+            Tap any date to cycle: Done → Skip → Miss → Clear
+          </p>
+        </div>
+      </div>
+    )
+  }
+
+  const completedCount = habits.filter(h => getStatus(h.id, today) === 'done').length
   const progress = habits.length ? Math.round((completedCount / habits.length) * 100) : 0
   const chartData = weekDays.map(day => ({
     ...day,
-    count: habits.filter(h => isDoneOn(h.id, day.date)).length
+    count: habits.filter(h => getStatus(h.id, day.date) === 'done').length
   }))
 
   const headerTitle =
-    tab === 'today' ? 'Today' : tab === 'stats' ? 'Stats & Progress' : 'Settings'
+    tab === 'today' ? 'Today' : tab === 'stats' ? 'Stats & History' : 'Settings'
 
   return (
     <div className="min-h-screen bg-zinc-950 text-zinc-100 pb-24">
@@ -383,7 +581,7 @@ export default function App() {
                 type="text"
                 value={newHabit}
                 onChange={e => setNewHabit(e.target.value)}
-                placeholder="New habit (e.g., Study DSA, Drink water)"
+                placeholder="New habit (e.g., Wake up 4)"
                 className="flex-1 px-4 py-3 rounded-2xl bg-zinc-900 border border-zinc-800 text-sm focus:outline-none focus:border-emerald-500"
               />
               <button
@@ -401,44 +599,75 @@ export default function App() {
                 </p>
               )}
               {habits.map((habit, index) => {
-                const done = todayLogs.has(habit.id)
+                const status = getStatus(habit.id, today)
+                const done = status === 'done'
+                const skipped = status === 'skipped'
                 const streak = getStreak(habit.id)
+
                 return (
                   <div
                     key={habit.id}
                     className={`flex items-center justify-between p-3.5 rounded-2xl border transition ${
-                      done ? 'bg-zinc-900/90 border-emerald-500/40' : 'bg-zinc-900/50 border-zinc-800'
+                      done
+                        ? 'bg-zinc-900/90 border-emerald-500/40'
+                        : skipped
+                        ? 'bg-zinc-900/70 border-zinc-600'
+                        : 'bg-zinc-900/50 border-zinc-800'
                     }`}
                   >
+                    {/* Check circle */}
                     <button
-                      onClick={() => toggleHabit(habit.id)}
-                      className="flex items-center gap-3 flex-1 text-left"
+                      onClick={() => toggleDoneToday(habit.id)}
+                      className={`w-7 h-7 rounded-full flex items-center justify-center border transition shrink-0 mr-3 ${
+                        done
+                          ? 'border-transparent bg-emerald-400 text-zinc-950'
+                          : skipped
+                          ? 'border-transparent bg-zinc-400 text-zinc-950'
+                          : 'border-zinc-700'
+                      }`}
+                      aria-label="Mark done"
                     >
-                      <div
-                        className={`w-7 h-7 rounded-xl flex items-center justify-center border transition shrink-0 ${
-                          done ? 'border-transparent text-zinc-950' : 'border-zinc-700'
-                        }`}
-                        style={{ backgroundColor: done ? habit.color : 'transparent' }}
-                      >
-                        {done && <Check className="w-4 h-4 stroke-[3]" />}
-                      </div>
-                      <div>
-                        <p className={`text-sm font-medium ${done ? 'line-through text-zinc-400' : ''}`}>
-                          {habit.name}
-                        </p>
-                        {showStreaks && (
-                          <p className="text-[11px] text-zinc-500 flex items-center gap-1 mt-0.5">
-                            <Flame className="w-3 h-3 text-amber-400" /> {streak} day streak
-                          </p>
-                        )}
-                      </div>
+                      {done && <Check className="w-4 h-4 stroke-[3]" />}
+                      {skipped && <Minus className="w-4 h-4 stroke-[3]" />}
                     </button>
 
+                    {/* Clickable title -> opens full month Habit details */}
+                    <button
+                      onClick={() => openHabitDetails(habit.id)}
+                      className="flex-1 text-left"
+                    >
+                      <p
+                        className={`text-sm font-medium ${
+                          done ? 'line-through text-zinc-400' : skipped ? 'text-zinc-400' : ''
+                        }`}
+                      >
+                        {habit.name}
+                      </p>
+                      {showStreaks && (
+                        <p className="text-[11px] text-zinc-500 flex items-center gap-1 mt-0.5">
+                          <Flame className="w-3 h-3 text-amber-400" /> {streak} day streak
+                          {skipped && <span className="text-zinc-400 ml-1">• Skipped</span>}
+                        </p>
+                      )}
+                    </button>
+
+                    {/* Skip / Move / Delete */}
                     <div className="flex items-center gap-0.5 shrink-0">
+                      <button
+                        onClick={() => toggleSkipToday(habit.id)}
+                        className={`px-2 py-1 rounded-lg text-[11px] font-medium border transition mr-1 ${
+                          skipped
+                            ? 'bg-zinc-300 text-zinc-950 border-transparent'
+                            : 'text-zinc-400 border-zinc-800 hover:border-zinc-600'
+                        }`}
+                        title="Skip today"
+                      >
+                        Skip
+                      </button>
                       <button
                         onClick={() => moveHabit(index, -1)}
                         disabled={index === 0}
-                        className="p-1.5 text-zinc-500 hover:text-zinc-200 disabled:opacity-20 transition"
+                        className="p-1 text-zinc-500 hover:text-zinc-200 disabled:opacity-20 transition"
                         aria-label="Move up"
                       >
                         <ArrowUp className="w-4 h-4" />
@@ -446,23 +675,21 @@ export default function App() {
                       <button
                         onClick={() => moveHabit(index, 1)}
                         disabled={index === habits.length - 1}
-                        className="p-1.5 text-zinc-500 hover:text-zinc-200 disabled:opacity-20 transition"
+                        className="p-1 text-zinc-500 hover:text-zinc-200 disabled:opacity-20 transition"
                         aria-label="Move down"
                       >
                         <ArrowDown className="w-4 h-4" />
-                      </button>
-                      <button
-                        onClick={() => deleteHabit(habit.id)}
-                        className="p-1.5 text-zinc-500 hover:text-rose-400 transition ml-1"
-                        aria-label="Delete habit"
-                      >
-                        <Trash2 className="w-4 h-4" />
                       </button>
                     </div>
                   </div>
                 )
               })}
             </div>
+            {habits.length > 0 && (
+              <p className="text-center text-[11px] text-zinc-500 mt-5">
+                Tap any habit name to open its full month calendar
+              </p>
+            )}
           </>
         )}
 
@@ -496,103 +723,41 @@ export default function App() {
               </div>
             </div>
 
-            <div className="flex gap-2 p-1 bg-zinc-900 border border-zinc-800 rounded-xl">
+            {/* Month Selector for All Habits */}
+            <div className="flex items-center justify-between px-3 py-2 rounded-2xl bg-zinc-900 border border-zinc-800">
               <button
-                onClick={() => setStatsRange('week')}
-                className={`flex-1 py-2 rounded-lg text-xs font-medium transition ${
-                  statsRange === 'week' ? 'bg-emerald-500 text-zinc-950' : 'text-zinc-400'
-                }`}
+                onClick={() => changeMonth(-1)}
+                className="p-1.5 text-zinc-400 hover:text-white"
               >
-                Week View
+                <ChevronLeft className="w-4 h-4" />
               </button>
+              <span className="text-sm font-semibold">{getMonthLabel(viewYear, viewMonth)}</span>
               <button
-                onClick={() => setStatsRange('month')}
-                className={`flex-1 py-2 rounded-lg text-xs font-medium transition ${
-                  statsRange === 'month' ? 'bg-emerald-500 text-zinc-950' : 'text-zinc-400'
-                }`}
+                onClick={() => changeMonth(1)}
+                className="p-1.5 text-zinc-400 hover:text-white"
               >
-                Month View (30d)
+                <ChevronRight className="w-4 h-4" />
               </button>
             </div>
 
-            {habits.length === 0 && (
-              <p className="text-center text-sm text-zinc-500 py-8">
-                Add habits on the Today tab to see graphs and grids.
-              </p>
-            )}
-
             <div className="space-y-3">
               {habits.map(habit => {
-                const days = statsRange === 'week' ? weekDays : monthDays
-                const completedInRange = days.filter(d => isDoneOn(habit.id, d.date)).length
+                const monthPct = getMonthPercentage(habit.id, viewYear, viewMonth)
                 const streak = getStreak(habit.id)
-
                 return (
-                  <div
+                  <button
                     key={habit.id}
-                    className="p-4 rounded-2xl bg-zinc-900 border border-zinc-800"
+                    onClick={() => setSelectedHabitId(habit.id)}
+                    className="w-full p-4 rounded-2xl bg-zinc-900 border border-zinc-800 flex items-center justify-between hover:border-zinc-600 transition text-left"
                   >
-                    <div className="flex items-center justify-between mb-3">
-                      <div className="flex items-center gap-2.5">
-                        <span
-                          className="w-2.5 h-2.5 rounded-full"
-                          style={{ backgroundColor: habit.color }}
-                        />
-                        <p className="text-sm font-medium">{habit.name}</p>
-                      </div>
-                      <span className="text-xs font-semibold text-amber-400 flex items-center gap-1">
-                        <Flame className="w-3.5 h-3.5" /> {streak}d
-                      </span>
+                    <div>
+                      <p className="text-sm font-medium">{habit.name}</p>
+                      <p className="text-[11px] text-zinc-400 flex items-center gap-1 mt-1">
+                        <Flame className="w-3 h-3 text-amber-400" /> {streak} day streak • Tap to view calendar
+                      </p>
                     </div>
-
-                    {statsRange === 'week' ? (
-                      <div className="grid grid-cols-7 gap-2">
-                        {weekDays.map(day => {
-                          const done = isDoneOn(habit.id, day.date)
-                          return (
-                            <button
-                              key={day.date}
-                              onClick={() => toggleHabit(habit.id, day.date)}
-                              className="flex flex-col items-center gap-1"
-                              title={day.date}
-                            >
-                              <div
-                                className={`w-8 h-8 rounded-xl border flex items-center justify-center transition ${
-                                  done ? 'border-transparent text-zinc-950' : 'border-zinc-800 bg-zinc-950'
-                                }`}
-                                style={{ backgroundColor: done ? habit.color : undefined }}
-                              >
-                                {done && <Check className="w-4 h-4 stroke-[3]" />}
-                              </div>
-                              <span className="text-[10px] text-zinc-500">{day.dayLabel}</span>
-                            </button>
-                          )
-                        })}
-                      </div>
-                    ) : (
-                      <div className="grid grid-cols-10 gap-1.5">
-                        {monthDays.map(day => {
-                          const done = isDoneOn(habit.id, day.date)
-                          return (
-                            <button
-                              key={day.date}
-                              onClick={() => toggleHabit(habit.id, day.date)}
-                              title={day.date}
-                              className="aspect-square rounded-md border border-zinc-800/80 transition"
-                              style={{
-                                backgroundColor: done ? habit.color : '#09090b',
-                                borderColor: done ? 'transparent' : undefined
-                              }}
-                            />
-                          )
-                        })}
-                      </div>
-                    )}
-
-                    <p className="text-[11px] text-zinc-500 mt-3">
-                      {completedInRange}/{days.length} completed in last {days.length} days • Tap any box to toggle
-                    </p>
-                  </div>
+                    <span className="text-sm font-bold text-emerald-400">{monthPct}%</span>
+                  </button>
                 )
               })}
             </div>
@@ -602,7 +767,6 @@ export default function App() {
         {/* SETTINGS TAB */}
         {tab === 'settings' && (
           <div className="space-y-5">
-            {/* Security Section (PIN Required to Edit Name / PIN) */}
             <div className="p-4 rounded-2xl bg-zinc-900 border border-zinc-800">
               <div className="flex items-center gap-2 mb-3">
                 <ShieldCheck className="w-4 h-4 text-emerald-400" />
@@ -646,7 +810,6 @@ export default function App() {
                 </form>
               ) : (
                 <div className="space-y-5">
-                  {/* Change Name */}
                   <form onSubmit={saveProfileName} className="space-y-2">
                     <label className="text-xs text-zinc-400">Display Name</label>
                     <div className="flex gap-2">
@@ -666,7 +829,6 @@ export default function App() {
                     </div>
                   </form>
 
-                  {/* Change PIN */}
                   <form onSubmit={saveNewPin} className="space-y-2 pt-3 border-t border-zinc-800">
                     <label className="text-xs text-zinc-400">Change 4-Digit PIN</label>
                     <div className="grid grid-cols-2 gap-2">
@@ -697,7 +859,6 @@ export default function App() {
                     </button>
                   </form>
 
-                  {/* Danger Zone: Reset */}
                   <div className="pt-3 border-t border-zinc-800">
                     <button
                       onClick={resetAllData}
@@ -711,10 +872,8 @@ export default function App() {
               )}
             </div>
 
-            {/* General App Preferences */}
             <div className="p-4 rounded-2xl bg-zinc-900 border border-zinc-800 space-y-4">
               <h2 className="text-sm font-semibold">App Preferences</h2>
-
               <div className="flex items-center justify-between">
                 <div>
                   <p className="text-sm">Require PIN on startup</p>
@@ -754,36 +913,12 @@ export default function App() {
                   />
                 </button>
               </div>
-
-              <div className="flex items-center justify-between">
-                <div>
-                  <p className="text-sm">Default Stats view</p>
-                  <p className="text-[11px] text-zinc-500">Grid shown when opening Stats</p>
-                </div>
-                <select
-                  value={defaultStatsRange}
-                  onChange={e => {
-                    const val = e.target.value
-                    setDefaultStatsRange(val)
-                    setStatsRange(val)
-                    db.meta.put({ key: 'defaultStatsRange', value: val })
-                  }}
-                  className="bg-zinc-950 border border-zinc-800 text-xs rounded-xl px-3 py-2 focus:outline-none focus:border-emerald-500"
-                >
-                  <option value="week">Week (7d)</option>
-                  <option value="month">Month (30d)</option>
-                </select>
-              </div>
             </div>
-
-            <p className="text-center text-[11px] text-zinc-500">
-              HabitFlow • Stored locally on this device • Zero servers
-            </p>
           </div>
         )}
       </div>
 
-      {/* Mobile-First Bottom Navigation */}
+      {/* Bottom Navigation */}
       <nav className="fixed bottom-0 inset-x-0 bg-zinc-950/90 backdrop-blur-lg border-t border-zinc-800">
         <div className="max-w-md mx-auto flex justify-around py-3">
           <button
@@ -825,3 +960,4 @@ export default function App() {
     </div>
   )
 }
+
